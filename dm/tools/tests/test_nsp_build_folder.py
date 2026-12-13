@@ -2,6 +2,7 @@
 # of their own, so one program's extract/<version>/RomFS.img does not replace another's (docs/reference/packing.md)
 import importlib.util
 from pathlib import Path
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -34,6 +35,18 @@ class BuildFolder(unittest.TestCase):
         others = [nsp.build_folder(args('/b/w', program=n, in_programs={}), NSP, f'010049900F54600{n}') for n in (1, 2)]
         self.assertEqual(others, [first / 'programs' / '010049900F546001_build', first / 'programs' / '010049900F546002_build'])
         self.assertEqual(len({first, *others}), 3)
+
+    def test_supplied_build_folder_link_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve(); nsps = root / 'game'; nsps.mkdir()
+            outside = root / 'outside'; outside.mkdir()
+            sentinel = outside / 'sentinel'; sentinel.write_bytes(b'outside stays')
+            build = nsp.build_folder(args(), nsps, '010049900F546000')
+            build.symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(nsp.BuildError, 'unsafe build folder'):
+                nsp.prepare_build_folder(build)
+            self.assertEqual(sentinel.read_bytes(), b'outside stays')
+            self.assertEqual(list(outside.iterdir()), [sentinel])
 
 
 if __name__ == '__main__':

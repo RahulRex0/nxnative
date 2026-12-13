@@ -23,7 +23,7 @@
 # --verify checks every file in the container against its size and SHA-256 and writes nothing: the check a build makes as it extracts, done in one read pass,
 # so a damaged container is reported before a build rather than partway through.
 # Usage: pack_nup.py <game.nup> [--version N] [--program N] [--work-dir DIR] [--verify]   (exit 1 on error)
-import argparse, hashlib, io, mmap, os, re, shutil, struct, sys
+import argparse, hashlib, io, mmap, os, re, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
 import nacp as _nacp, npdm as _npdm, romfs_image
@@ -411,16 +411,20 @@ def romfs_bytes(n, k, base):   # the bytes of the images packing version k write
 def exefs(n, k, dst):   # the package's ExeFS into dst, kept as it is when every file there has the same content
     files = [(name, i) for name, isdir, i in n.children(k.exefs) if not isdir and not name.startswith(b'.')]
     def same():
-        if not dst.is_dir() or {os.fsencode(p.name) for p in dst.iterdir()} != {name for name, _ in files}: return False
-        def sha(f):
-            with open(f, 'rb') as h: return hashlib.file_digest(h, 'sha256').digest()
-        return all(sha(dst / os.fsdecode(name)) == n.files[i][2] for name, i in files)
+        try: directory = romfs_image.output_dir(dst)
+        except FileNotFoundError: return False
+        try:
+            if {os.fsencode(name) for name in os.listdir(directory)} != {name for name, _ in files}: return False
+            def sha(name):
+                fd = os.open(os.fsdecode(name), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory)
+                with os.fdopen(fd, 'rb') as h: return hashlib.file_digest(h, 'sha256').digest()
+            return all(sha(name) == n.files[i][2] for name, i in files)
+        finally: os.close(directory)
     if same(): return
-    tmp = dst.with_name(dst.name + '.partial')
-    shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
-    for name, i in files:
-        with open(tmp / os.fsdecode(name), 'wb') as f: n.copy(i, f)
-    shutil.rmtree(dst, ignore_errors=True); tmp.rename(dst)
+    def populate(directory):
+        for name, i in files:
+            with romfs_image.create_output_file(directory, os.fsdecode(name)) as f: n.copy(i, f)
+    romfs_image.replace_output_dir(dst, populate)
 
 
 def entries(n, d):   # romfs_image.entries for a folder of the container: [name, file index, is dir, a, b], breadth-first
@@ -466,12 +470,12 @@ def verified(n, ents, dst):
 def pack(n, d, img, say=print, step=lambda s: None):
     """The RomFS folder d of the container → img. Returns how: 'kept' (the stamp says the container tree and the packers are the same), 'verified' (the stamp is
     from another packer, but the image checks against the container's hashes: its stamp is renewed) or 'packed'. step(name): the step it is in, for a progress line"""
-    img.parent.mkdir(parents=True, exist_ok=True)
+    romfs_image.ensure_output_dir(img.parent)
     dst = os.fspath(img)
     digest = hashlib.sha256(Path(romfs_image.__file__).read_bytes() + Path(__file__).read_bytes() + n.toc_sha + struct.pack('<I', d)).hexdigest()   # the TOC hash covers every name and file hash
     if romfs_image.reusable(dst, digest): return 'kept'
     ents = entries(n, d)
-    if img.is_file():   # a packer update changes the digest, not the image: check its bytes before unpacking minutes of data again
+    if romfs_image.is_output_file(img):   # a packer update changes the digest, not the image: check its bytes before unpacking minutes of data again
         step('checking the image'); say(f'checking {img} against {n.path.name}')
         if identity := verified(n, ents, dst):
             romfs_image.stamp(dst, digest, identity)
@@ -481,7 +485,9 @@ def pack(n, d, img, say=print, step=lambda s: None):
     part = dst + '.part'
     try: romfs_image.publish(romfs_image.write(ents, dst, n.copy), dst, digest)
     except BaseException:
-        Path(part).unlink(missing_ok=True); raise
+        try: romfs_image.remove_output(part)
+        except OSError: pass
+        raise
     say(f'  {len(ents):,} entries, {img.stat().st_size / 2**30:.2f} GB')
     return 'packed'
 
@@ -527,8 +533,8 @@ def control(k, out, fallback=None, base=None, *, say=print):
     nacp_bytes = meta.get(T_NACP)
     icon = icon_of(meta) or (icon_of(base.meta(say=say)) if base is not None and base is not k else None)
     for name, data in (('control.nacp', nacp_bytes), ('icon.jpg', icon)):
-        if data: (out / name).write_bytes(data)
-        else: (out / name).unlink(missing_ok=True)
+        if data: romfs_image.atomic_output(out / name, lambda f, data=data: f.write(data))
+        else: romfs_image.remove_output(out / name)
 
 
 def romfs_of(k, base):   # the RomFS folder a version runs with: its own, or the base game's for an update without one
@@ -541,8 +547,7 @@ PROGRAMS = 'romfs_programs'   # beside a version's RomFS.img: <index>.img, the R
 
 
 def _remove_entry(path):   # remove a generated file, symlink (without following it) or directory inside the version output folder
-    if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
-    else: path.unlink(missing_ok=True)
+    romfs_image.remove_output(path)
 
 
 def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=None):
@@ -551,8 +556,8 @@ def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=N
     if k.exefs == NO_DIR or n.child(k.exefs, b'main') is None or n.child(k.exefs, b'main.npdm') is None: raise Error(f'{k.name}: no exefs/main and exefs/main.npdm')
     if (pid := program_id(n.read(n.child(k.exefs, b'main.npdm')), f'{k.name} exefs/main.npdm')) != app: raise Error(f'{k.name}: program ID {pid:016X}, the base is {app:016X}')
     d = romfs_of(k, base)
+    romfs_image.ensure_output_dir(out)
     _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
-    out.mkdir(parents=True, exist_ok=True)
     exefs(n, k, out / 'ExeFS')
     how = pack(n, d, out / 'RomFS.img', say, step)
     others = {f'{idx}.img': sd for idx, sd in sibling_romfs(n, k).items()}
@@ -575,9 +580,13 @@ def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=N
 def pack_dlc(n, app, dlc, aoc, say=print):   # {DLC title ID: package} → aoc/<index>.img (index = title ID − the add-on content base ID scan found); images of DLC no longer in the container go
     first = n.aoc_base if n.aoc_base is not None else app + 0x1000
     want = {f'{tid - first}.img': k for tid, k in dlc.items()}
-    if aoc.is_dir():
-        for f in aoc.iterdir():
-            if f.name.removesuffix('.inputs.json') not in want: f.unlink()
+    try: directory = romfs_image.output_dir(aoc)
+    except FileNotFoundError: pass
+    else:
+        try: names = os.listdir(directory)
+        finally: os.close(directory)
+        for name in names:
+            if name.removesuffix('.inputs.json') not in want: romfs_image.remove_output(aoc / name)
     for name, k in want.items(): pack(n, k.romfs, aoc / name, say)
 
 
@@ -605,7 +614,7 @@ def main():
             k = vers[ver] if ver else base
             if k is None: raise Error(f'{path.name}: no base game (version 0); choose a standalone update version')
             if base is None: print(NO_BASE, flush=True)
-            work =(a.work_dir or path.parent / f'{app:016X}_build').resolve()
+            work = Path(os.path.abspath(os.path.expanduser(a.work_dir or path.parent / f'{app:016X}_build')))
             out = work / 'extract' / f'v{ver}'
             print(f'{app:016X} version {ver}: {k.name}', flush=True)
             say = lambda s: print(s, flush=True)

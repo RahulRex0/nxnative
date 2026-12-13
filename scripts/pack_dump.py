@@ -16,7 +16,7 @@
 #   extract/v<version>/control.nacp, icon.jpg   from an extracted Control NCA (control/control.nacp, control/icon_*.dat; an Ounce 0400 program prefers control/Acd_1/), or loose adjacent files, when present
 # The title ID is the program ID in main.npdm. A repeat run keeps code modules that are the same and an image whose source tree, packer and image are unchanged (romfs_image.py --reuse).
 # Usage: pack_dump.py <dump folder> [--version N] [--work-dir DIR]   (exit 1 on error)
-import argparse, filecmp, shutil, subprocess, sys
+import argparse, os, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
 import nacp as _nacp, npdm as _npdm, romfs_image
@@ -44,17 +44,60 @@ def clone(src, dst):   # an APFS clone on the same volume, else a copy
     if subprocess.run(['cp', '-c', src, dst], capture_output=True).returncode != 0: shutil.copy2(src, dst)
 
 
+def _copy_output(src, dst):
+    """Copy one generated file through an exclusive descriptor, then atomically replace its output leaf."""
+    def write(out):
+        with open(src, 'rb') as source: shutil.copyfileobj(source, out, 8 << 20)
+        meta = src.stat()
+        os.fchmod(out.fileno(), meta.st_mode)
+        os.utime(out.fileno(), ns=(meta.st_atime_ns, meta.st_mtime_ns))
+    romfs_image.atomic_output(dst, write)
+
+
+def _same_output(src, dst):
+    """Compare a regular generated leaf without following it or any output ancestor."""
+    try:
+        directory = romfs_image.output_dir(dst.parent)
+        fd = os.open(dst.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory)
+    except OSError:
+        if 'directory' in locals(): os.close(directory)
+        return False
+    try:
+        with os.fdopen(fd, 'rb') as old, open(src, 'rb') as new:
+            while a := old.read(8 << 20):
+                if a != new.read(len(a)): return False
+            return not new.read(1)
+    finally: os.close(directory)
+
+
 def exefs(src, dst):
     files = sorted(f for f in src.iterdir() if f.is_file() and not f.name.startswith('.'))
-    if dst.is_dir() and {f.name for f in files} == {f.name for f in dst.iterdir()} and all(filecmp.cmp(f, dst / f.name, shallow=False) for f in files): return
-    tmp = dst.with_name(dst.name + '.partial')
-    shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
-    for f in files: clone(f, tmp / f.name)
-    shutil.rmtree(dst, ignore_errors=True); tmp.rename(dst)
+    try: directory = romfs_image.output_dir(dst)
+    except FileNotFoundError: directory = None
+    if directory is not None:
+        try:
+            same = {f.name for f in files} == set(os.listdir(directory))
+            for f in files if same else ():
+                fd = os.open(f.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory)
+                with os.fdopen(fd, 'rb') as old, open(f, 'rb') as new:
+                    while a := old.read(8 << 20):
+                        if a != new.read(len(a)): same = False; break
+                    if same and new.read(1): same = False
+                if not same: break
+            if same: return
+        finally: os.close(directory)
+    def populate(directory):
+        for f in files:
+            with romfs_image.create_output_file(directory, f.name) as out:
+                with open(f, 'rb') as source: shutil.copyfileobj(source, out, 8 << 20)
+                meta = f.stat()
+                os.fchmod(out.fileno(), meta.st_mode)
+                os.utime(out.fileno(), ns=(meta.st_atime_ns, meta.st_mtime_ns))
+    romfs_image.replace_output_dir(dst, populate)
 
 
 def pack(src, img, say=print):
-    img.parent.mkdir(parents=True, exist_ok=True)
+    romfs_image.ensure_output_dir(img.parent)
     say(f'packing {src} → {img}')
     try: n = romfs_image.pack(src, img, reuse=True)
     except RuntimeError as e: raise Error(f'{src}: {e}') from e   # the files changed while packing
@@ -137,23 +180,22 @@ def control_sources(src, app=None):
 
 
 def copy_control(src, out):   # map extracted Control NCA metadata to nx_extract's layout (out/{control.nacp,icon.jpg}), clearing stale outputs
+    romfs_image.ensure_output_dir(out)
     for name, source in control_sources(src).items():
         dest = out / name
-        if source is None: dest.unlink(missing_ok=True); continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.is_file() and not dest.is_symlink() and filecmp.cmp(source, dest, shallow=False): continue
-        dest.unlink(missing_ok=True)
-        clone(source, dest)
+        if source is None: romfs_image.remove_output(dest); continue
+        if _same_output(source, dest): continue
+        _copy_output(source, dest)
 
 
 def _remove_entry(path):   # remove a generated file, symlink (without following it) or directory inside the version output folder
-    if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
-    else: path.unlink(missing_ok=True)
+    romfs_image.remove_output(path)
 
 
 def pack_version(src, app, out, say=print):   # one version's folder (base/ or updates/<version>/) → out/ExeFS, out/RomFS.img and control metadata
     if not (src / 'exefs/main').is_file() or not (src / 'exefs/main.npdm').is_file() or not (src / 'romfs').is_dir(): raise Error(f'{src}: no exefs/main, exefs/main.npdm and romfs')
     if (pid := program_id(src / 'exefs/main.npdm')) != app: raise Error(f'{src}: program ID {pid:016X}, the base is {app:016X}')
+    romfs_image.ensure_output_dir(out)
     _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     exefs(src / 'exefs', out / 'ExeFS')
     copy_control(src, out)
@@ -164,9 +206,13 @@ def pack_version(src, app, out, say=print):   # one version's folder (base/ or u
 def pack_dlc(app, dlc, aoc, say=print, *, aoc_base=None):   # {DLC title ID: its RomFS folder} → aoc/<index>.img; images of DLC no longer in the folder go
     base = (app & ~0xFFF) + 0x1000 if aoc_base is None else aoc_base
     want = {f'{tid - base}.img': roms for tid, roms in dlc.items()}
-    if aoc.is_dir():
-        for f in aoc.iterdir():
-            if f.name.removesuffix('.inputs.json') not in want: f.unlink()
+    try: directory = romfs_image.output_dir(aoc)
+    except FileNotFoundError: pass
+    else:
+        try: names = os.listdir(directory)
+        finally: os.close(directory)
+        for name in names:
+            if name.removesuffix('.inputs.json') not in want: romfs_image.remove_output(aoc / name)
     for name, roms in want.items(): pack(roms, aoc / name, say)
 
 
@@ -186,13 +232,13 @@ def main():
         src = vers[ver] if ver else base
         _, aoc_base = identities(dump, app, vers)
         pid = version_program_id(src, app)
-        work = (a.work_dir or dump / f'{pid:016X}_build').resolve()
+        work = Path(os.path.abspath(os.path.expanduser(a.work_dir or dump / f'{pid:016X}_build')))
         out = work / 'extract' / f'v{ver}'
         print(f'{pid:016X} version {ver}: {src}', flush=True)
         say = lambda s: print(s, flush=True)
         pack_version(src, pid, out, say)
         pack_dlc(app, dlc, work / 'aoc', say, aoc_base=aoc_base)
-    except Error as e: sys.exit(f'[RED] {e}')
+    except (Error, OSError) as e: sys.exit(f'[RED] {e}')
     print(f'done: {out}' + (f', {len(dlc)} DLC in {work / "aoc"}' if dlc else ''))
 
 

@@ -191,6 +191,40 @@ class Images(unittest.TestCase):
                     image.pack(self.src, self.dst, reuse=True)
                 self.assertEqual(image.file_identity(self.dst), old_id)
 
+    def test_output_links_are_replaced_without_touching_their_targets(self):
+        (self.src / 'data').write_bytes(b'packed data')
+        sentinel = self.root / 'outside'; sentinel.write_bytes(b'outside stays')
+        links = ('romfs.img', 'romfs.img.part', 'romfs.img.inputs.json', 'romfs.img.inputs.json.part')
+        for linked in links:
+            with self.subTest(link=linked):
+                for name in links:
+                    p = self.root / name
+                    if p.exists() or p.is_symlink(): p.unlink()
+                (self.root / linked).symlink_to(sentinel)
+                image.pack(self.src, self.dst, reuse=True)
+                self.assertEqual(sentinel.read_bytes(), b'outside stays')
+                self.assertTrue(self.dst.is_file()); self.assertFalse(self.dst.is_symlink())
+                self.assertTrue(Path(str(self.dst) + '.inputs.json').is_file())
+
+    def test_linked_output_ancestor_is_refused(self):
+        outside = self.root / 'outside-dir'; outside.mkdir()
+        sentinel = outside / 'sentinel'; sentinel.write_bytes(b'outside stays')
+        linked = self.root / 'linked'; linked.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError): image.pack(self.src, linked / 'RomFS.img')
+        self.assertEqual(sentinel.read_bytes(), b'outside stays')
+        self.assertEqual(list(outside.iterdir()), [sentinel])
+
+    def test_output_descriptor_survives_parent_swap(self):
+        output = self.root / 'output'; output.mkdir()
+        directory = image.output_dir(output)
+        moved = self.root / 'moved'; output.rename(moved); output.mkdir()
+        try:
+            with image.create_output_file(directory, 'owned') as f: f.write(b'checked directory')
+        finally:
+            os.close(directory)
+        self.assertEqual((moved / 'owned').read_bytes(), b'checked directory')
+        self.assertFalse((output / 'owned').exists())
+
     def test_push_helper_refreshes_cache_and_propagates_copy_failure(self):
         resources = self.root / 'resources.env'
         resources.write_text('DM_RESOURCE_ROMFS=' + shlex.quote(str(self.src)) + '\n')

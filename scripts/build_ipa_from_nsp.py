@@ -848,7 +848,7 @@ def code_modules(fam, k, dst):   # the ExeFS of a NUP package or a dump's versio
         if pack_dump.has_code(k): pack_dump.exefs(k / 'exefs', dst)
         return
     try: pack_nup.exefs(fam['nup'], k, dst)
-    except pack_nup.Error as e: raise BuildError(str(e)) from e
+    except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
 
 
 def package_size(fam, k):   # (name, bytes) of a package for the survey report: an NSP file, a NUP package (its files' size), a dump's folder, or an existing build's version folder
@@ -908,7 +908,7 @@ def survey_nup(n, k, base, out):
     modules, whole: their imports decide the graphics API and the modules) and the package's control data, else its base game's. Returns the files listed"""
     out.mkdir(parents=True)
     try: pack_nup.exefs(n, k, out / 'ExeFS')
-    except pack_nup.Error as e: raise BuildError(str(e)) from e
+    except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
     rows, seen = [], set()
     def walk(d, pre, scope=''):
         for name, isdir, i in n.children(d):
@@ -1091,7 +1091,7 @@ EMPTY_TABLES = {   # the shader tables before (or, for a Vulkan game, instead of
 
 def work_dir(args):   # the build folder --work-dir / WORK_DIR names, used as given; None = the default, <title ID>_build in the NSP folder
     w = args.work_dir or WORK_DIR
-    return Path(os.path.expanduser(w)).resolve() if w else None
+    return Path(os.path.abspath(os.path.expanduser(w))) if w else None
 
 
 def build_root(args):
@@ -1100,8 +1100,11 @@ def build_root(args):
     if work_dir(args): return None
     root = getattr(args, 'build_root', None) or BUILD_ROOT
     if not root: return None
-    p = Path(os.path.expanduser(root)).resolve()
-    if not p.is_dir(): raise BuildError(f'no such folder (--build-root / BUILD_ROOT): {p} (is its drive connected?)')
+    p = Path(os.path.abspath(os.path.expanduser(root)))
+    try: directory = romfs_image.output_dir(p)
+    except FileNotFoundError: raise BuildError(f'no such folder (--build-root / BUILD_ROOT): {p} (is its drive connected?)') from None
+    except OSError as e: raise BuildError(f'unsafe --build-root / BUILD_ROOT (links are refused): {p}: {e}') from e
+    else: os.close(directory)
     return p
 
 
@@ -1124,6 +1127,13 @@ def build_folder(args, nsp_dir, gid):
     work = work_dir(args)
     if not work: return (build_root(args) or nsp_dir) / f'{gid}_build'
     return work / 'programs' / f'{gid}_build' if getattr(args, 'in_programs', None) is not None else work
+
+
+def prepare_build_folder(path):
+    """Create a build folder through a no-follow component walk, rejecting a supplied output-tree link before any build writes."""
+    try: romfs_image.ensure_output_dir(path)
+    except OSError as e: raise BuildError(f'unsafe build folder (links are refused): {path}: {e}') from e
+    return path
 
 
 SCRATCH_PREFIX = 'nxnative-work-'   # task-owned subdirectories created inside a caller-provided WORK root
@@ -1239,7 +1249,7 @@ def write_profile(pdir, app, f, program_of=None):
     The keys the game files decide come from dm/games/profile_guess.py (each written under its reason): the modules to load, the memory partition, engine presets; the rest keeps game.py's
     defaults until the heap check (below) or a developer sets it. What the files show at every build is not written: the graphics API and the shader sources (shader_sources), the shared-font
     layout and the NVN API version (the host reads the SDK version)"""
-    pdir.mkdir(parents=True, exist_ok=True)
+    prepare_build_folder(pdir)
     if (pdir / 'game.tsv').exists():
         say(f'reusing the provisional profile: {pdir / "game.tsv"} (delete it to regenerate from the survey)')
         return
@@ -1670,7 +1680,7 @@ def extract_nup(ex, name, k, base, app, n, total=None):   # one version of a NUP
     try:
         PROG.stage(f'unpack {name}', poll=poll, unit='B', total=pack_nup.romfs_bytes(n, k, base) if total is None else total, est=True)
         how = pack_nup.pack_version(n, k, base, app, dst, say=lambda s: None, step=lambda s: PROG.set(step=s), note=say)
-    except pack_nup.Error as e: raise BuildError(str(e)) from e
+    except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
     PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B') + {'kept': ', reused (inputs unchanged)', 'verified': ', reused (image checked)'}.get(how, ''))
     return dst
 
@@ -1779,7 +1789,7 @@ def scan_dump(dump, want=None, package=''):
         if base is not None and pid != app: base = None
         updates = [(v, src) for v, src in sorted(vers.items())
                    if not pack_dump.has_code(src) or pack_dump.version_program_id(src, app) == pid]
-    except pack_dump.Error as e: raise BuildError(str(e)) from e
+    except (pack_dump.Error, OSError) as e: raise BuildError(str(e)) from e
     if want is not None and want not in (app, pid): raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {dump}, which holds {pid:016X}')
     return pid, {'base': base, 'updates': updates, 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True, 'aoc_base': aoc_base}
 
@@ -1791,7 +1801,7 @@ def extract_dump(ex, name, src, app, total=None):   # one version of a dump fold
         except OSError: return None
     PROG.stage(f'pack {name}', poll=poll, unit='B', total=tree_size(src / 'romfs')[1] if total is None else total, est=True)
     try: pack_dump.pack_version(src, app, dst, say=lambda s: None)
-    except pack_dump.Error as e: raise BuildError(str(e)) from e
+    except (pack_dump.Error, OSError) as e: raise BuildError(str(e)) from e
     PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B'))
     return dst
 
@@ -1996,14 +2006,14 @@ def extract_aoc(nx, keys, repo, work, app, fam, logs):
         rmtree(work / 'aoc.key')
         PROG.stage('unpack DLC', step='unpacking')
         try: pack_nup.pack_dlc(fam['nup'], app, {tid: k for tid, _, k in fam['dlc']}, work / 'aoc', say=lambda s: None)
-        except pack_nup.Error as e: raise BuildError(str(e)) from e
+        except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
         PROG.end(f'{len(fam["dlc"])} DLC')
         return work / 'aoc'
     if fam.get('dump'):
         rmtree(work / 'aoc.key')
         PROG.stage('pack DLC', step='packing')
         try: pack_dump.pack_dlc(app, {tid: roms for tid, _, roms in fam['dlc']}, work / 'aoc', say=lambda s: None, aoc_base=fam.get('aoc_base'))
-        except pack_dump.Error as e: raise BuildError(str(e)) from e
+        except (pack_dump.Error, OSError) as e: raise BuildError(str(e)) from e
         PROG.end(f'{len(fam["dlc"])} DLC')
         return work / 'aoc'
     tmp, dst = work / 'aoc.partial', work / 'aoc'; rmtree(tmp)
@@ -4314,7 +4324,9 @@ def _main(args, cleanup):
             packages.check_keys(fam)
         if PROGRAM_INDEX:   # one program of a multi-program application, packed as a game of its own: its title ID names the profile and the build folder
             app += PROGRAM_INDEX; say(f'program {PROGRAM_INDEX} of the application: title ID {app:016X}')
+        prepare_build_folder(build_folder(args, nsp_dir, f'{app:016X}'))
         fam = decompress_nsz(nsp_dir, app, fam, keys, env, work_dir(args) or (root / f'{app:016X}_build' if root else None))
+    prepare_build_folder(build_folder(args, nsp_dir, f'{app:016X}'))
     force =args.provisional or PROVISIONAL   # a provisional profile even when dm/games has one (testing the guesses)
     own = own_profile_folders(args, nsp_dir, app)   # this script's own provisional and derived profiles: never taken as registered ones, wherever DM_GAMES_DIR puts them
     g, provisional, shadowed = None if force else gamemod.by_title(app, own), False, False
@@ -4358,7 +4370,7 @@ def _main(args, cleanup):
         if derived: say(f'{derived}: packing {pkg_ver} from a profile derived from it')
     has_committed_map = g.table('shader_map.tsv').is_file()
     versions = [pkg_ver] if (derived or not has_committed_map) else need + ([pkg_ver] if pkg_ver not in need else [])
-    work = build_folder(args, nsp_dir, g.id); BUILD_FOLDERS.add(work)
+    work = prepare_build_folder(build_folder(args, nsp_dir, g.id)); BUILD_FOLDERS.add(work)
     out_home = out_dir or work.parent   # by default next to the build folder (the NSP folder, beside the NSPs and <id>_build/, unless --work-dir or --build-root moved it)
     out_ipa = out_file or out_home / g.get('ipa')
     if shadowed and not out_file: out_ipa = out_ipa.with_name(out_ipa.stem + '-provisional.ipa')   # never over the IPA of the game's real profile
