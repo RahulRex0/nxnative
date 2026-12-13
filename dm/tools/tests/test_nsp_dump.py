@@ -166,6 +166,31 @@ class Scan(Base):
 class Pack(Base):
     def out(self): return self.dump / 'out'
 
+    def test_generated_leaves_replace_links_without_overwriting_targets(self):
+        src = self.dump / f'updates/{VER}'
+        (src / 'control.nacp').write_bytes(make_nacp('Dump Title'))
+        (src / 'icon.jpg').write_bytes(b'dump icon')
+        outside = self.dump.parent / 'outside'; outside.mkdir()
+        sentinels = {}
+        out = self.out(); out.mkdir()
+        for leaf in ('control.nacp', 'control.nacp.part', 'icon.jpg', 'icon.jpg.part', 'RomFS.img.part', 'RomFS.img.inputs.json.part', 'ExeFS.partial'):
+            sentinels[leaf] = outside / leaf.replace('.', '_')
+            sentinels[leaf].write_bytes(b'outside stays')
+            (out / leaf).symlink_to(sentinels[leaf])
+        pack_dump.pack_version(src, TID, out, say=lambda s: None)
+        self.assertTrue((out / 'RomFS.img').is_file())
+        self.assertEqual((out / 'icon.jpg').read_bytes(), b'dump icon')
+        for sentinel in sentinels.values(): self.assertEqual(sentinel.read_bytes(), b'outside stays')
+
+    def test_linked_version_output_is_refused(self):
+        outside = self.dump.parent / 'outside'; outside.mkdir()
+        sentinel = outside / 'sentinel'; sentinel.write_bytes(b'outside stays')
+        linked = self.dump.parent / 'linked-version'; linked.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError):
+            pack_dump.pack_version(self.dump / f'updates/{VER}', TID, linked, say=lambda s: None)
+        self.assertEqual(sentinel.read_bytes(), b'outside stays')
+        self.assertEqual(list(outside.iterdir()), [sentinel])
+
     def test_update_packed_on_its_own(self):
         pack_dump.pack_version(self.dump / f'updates/{VER}', TID, self.out(), say=lambda s: None)
         self.assertEqual((self.out() / 'ExeFS/main').read_bytes(), b'new code')

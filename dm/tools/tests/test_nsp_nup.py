@@ -542,6 +542,29 @@ class Pack(Base):
 
     def out(self): return self.dir / 'out'
 
+    def test_generated_leaves_replace_links_without_overwriting_targets(self):
+        n = self.open(); app, base, _, _ = pack_nup.scan(n)
+        sentinel = self.dir / 'outside'; sentinel.write_bytes(b'outside stays')
+        leaves = ('control.nacp', 'control.nacp.part', 'icon.jpg', 'icon.jpg.part', 'RomFS.img.part', 'RomFS.img.inputs.json.part', 'ExeFS.partial')
+        for leaf in leaves:
+            with self.subTest(leaf=leaf):
+                out = self.out() / leaf.replace('.', '_'); out.mkdir(parents=True)
+                (out / leaf).symlink_to(sentinel)
+                pack_nup.pack_version(n, base, base, app, out, say=lambda s: None)
+                self.assertEqual(sentinel.read_bytes(), b'outside stays')
+                self.assertTrue((out / 'RomFS.img').is_file())
+                self.assertTrue((out / 'control.nacp').is_file())
+                self.assertTrue((out / 'icon.jpg').is_file())
+
+    def test_linked_version_output_is_refused(self):
+        n = self.open(); app, base, _, _ = pack_nup.scan(n)
+        outside = self.dir / 'outside-dir'; outside.mkdir()
+        sentinel = outside / 'sentinel'; sentinel.write_bytes(b'outside stays')
+        linked = self.dir / 'linked-version'; linked.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError): pack_nup.pack_version(n, base, base, app, linked, say=lambda s: None)
+        self.assertEqual(sentinel.read_bytes(), b'outside stays')
+        self.assertEqual(list(outside.iterdir()), [sentinel])
+
     def test_standalone_updates_keep_their_versions_and_dlc(self):
         write_nup(self.path, [(1, TID, VER, version(marker='older'), META),
                               (1, TID, VER + 1, version(main=b'newest', marker='newest'), tlv([(pack_nup.T_ICON, b'new icon')])),
@@ -1487,30 +1510,14 @@ class WriterErrors(Base):
         img = work / 'extract/v0/RomFS.img'
         previous = img.read_bytes()
 
-        # Replace NUP with updated RomFS and fail writing RomFS.img.part with ENOSPC
+        # Replace NUP with updated RomFS and fail after writing RomFS.img.part with ENOSPC.
         write_nup(self.path, [(0, TID, 0, v2, META)])
-        real_open = open
+        real_write = romfs_image.write
+        def failed_write(*args):
+            real_write(*args)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
-        class FailingWriter:
-            def __init__(self, f):
-                self._f = f
-                self._writes = 0
-            def write(self, data):
-                self._writes += 1
-                if self._writes >= 2:
-                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-                return self._f.write(data)
-            def __enter__(self): return self
-            def __exit__(self, *a): return self._f.__exit__(*a)
-            def __getattr__(self, name): return getattr(self._f, name)
-
-        def patched_open(file, mode='r', *a, **kw):
-            f = real_open(file, mode, *a, **kw)
-            if 'w' in mode and os.fspath(file).endswith('RomFS.img.part'):
-                return FailingWriter(f)
-            return f
-
-        with mock.patch.object(romfs_image, 'open', side_effect=patched_open, create=True), \
+        with mock.patch.object(romfs_image, 'write', side_effect=failed_write), \
              mock.patch.object(sys, 'argv', ['pack_nup.py', str(self.path), '--work-dir', str(work)]):
             with self.assertRaises(SystemExit) as ctx:
                 pack_nup.main()

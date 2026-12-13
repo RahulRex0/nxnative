@@ -14,7 +14,7 @@
 # Names are the guest names: a host name chosen on a case collision (.dm-case-N) is replaced by the one in its xattr, as hle_fs.c's guest_name does.
 # Usage: romfs_image.py [--reuse] <RomFS folder> <out image>   (written to <out>.part, renamed at the end)
 # --reuse checks the source tree's names and file metadata, the packer's version and the image's identity before keeping a previous image.
-import argparse, hashlib, json, os, struct, subprocess
+import argparse, errno, hashlib, json, os, shutil, stat, struct, subprocess
 from pathlib import Path
 
 MAGIC = b'DMROMFS1'
@@ -25,6 +25,129 @@ GUEST_NAME = 'org.d2rmobile.guest-name'
 # may). Packed, a game that lists a folder sees one more entry: Nintendo Switch Sports Resort cuts each name at its first '.', loaded "Parameter/<folder>/" with an empty name, got
 # no resource and crashed at main+0x9d7c60. A folder's artifacts are left out of the image (and out of a NUP's, pack_nup.py), as they are of the survey's file list
 ARTIFACTS = {b'.listing'}
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+
+
+def output_dir(path, create=False):
+    """Open path as a directory without following a link in any component; create missing components when requested.
+
+    The returned descriptor owns the directory reached by the checked walk. Callers use it for every output operation, so replacing a
+    checked parent concurrently cannot redirect a write.
+    """
+    path = Path(os.path.abspath(os.fspath(path)))
+    fd, walked = os.open(os.sep, _DIR_FLAGS), Path(os.sep)
+    try:
+        for name in path.parts[1:]:
+            if create:
+                try: os.mkdir(name, dir_fd=fd)
+                except FileExistsError: pass
+            try: child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            except OSError as e:
+                where = walked / name
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise OSError(e.errno, f'output path component is not a real directory (links are refused): {where}', os.fspath(where)) from e
+                raise
+            os.close(fd); fd, walked = child, walked / name
+        return fd
+    except BaseException:
+        os.close(fd); raise
+
+
+def ensure_output_dir(path):
+    fd = output_dir(path, create=True)
+    os.close(fd)
+
+
+def is_output_file(path):
+    """Whether path is a regular file reached without following an output link."""
+    parent_path, name = _leaf(path)
+    try:
+        parent = output_dir(parent_path)
+        return stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+    finally:
+        if 'parent' in locals(): os.close(parent)
+
+
+def _leaf(path):
+    path = Path(os.path.abspath(os.fspath(path)))
+    if path.name in ('', '.', '..'): raise ValueError(f'output must name a file: {path}')
+    return path.parent, path.name
+
+
+def _remove_at(parent, name, missing_ok=True):
+    try: mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        if missing_ok: return
+        raise
+    if stat.S_ISDIR(mode):
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise OSError(errno.ENOTSUP, 'descriptor-relative directory removal is unavailable')
+        shutil.rmtree(name, dir_fd=parent)
+    else:
+        os.unlink(name, dir_fd=parent)
+
+
+def remove_output(path, missing_ok=True):
+    """Remove one output entry without following it or a link in its parent path."""
+    parent_path, name = _leaf(path)
+    try: parent = output_dir(parent_path)
+    except FileNotFoundError:
+        if missing_ok: return
+        raise
+    try: _remove_at(parent, name, missing_ok)
+    finally: os.close(parent)
+
+
+def _part_at(parent, name):
+    """Create a clean, exclusive temporary leaf in an already checked directory."""
+    _remove_at(parent, name)
+    return os.open(name, _FILE_FLAGS, 0o666, dir_fd=parent)
+
+
+def atomic_output(path, write):
+    """Write a generated file and replace path atomically, without following output links. write(file) supplies its bytes."""
+    parent_path, name = _leaf(path)
+    parent = output_dir(parent_path, create=True)
+    part = name + '.part'
+    try:
+        fd = _part_at(parent, part)
+        try:
+            with os.fdopen(fd, 'wb') as out: write(out)
+        except BaseException:
+            _remove_at(parent, part); raise
+        os.replace(part, name, src_dir_fd=parent, dst_dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def replace_output_dir(path, populate):
+    """Populate and publish a generated directory through descriptors. populate(fd) writes its regular children."""
+    parent_path, name = _leaf(path)
+    parent = output_dir(parent_path, create=True)
+    part = name + '.partial'
+    try:
+        _remove_at(parent, part)
+        os.mkdir(part, dir_fd=parent)
+        child = os.open(part, _DIR_FLAGS, dir_fd=parent)
+        try: populate(child)
+        except BaseException:
+            os.close(child); _remove_at(parent, part); raise
+        os.close(child)
+        _remove_at(parent, name)
+        os.rename(part, name, src_dir_fd=parent, dst_dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def create_output_file(directory, name):
+    """Create one regular file exclusively in an output-directory descriptor and return a binary stream."""
+    if Path(name).name != name or name in ('', '.', '..'): raise ValueError(f'invalid output file name: {name!r}')
+    return os.fdopen(os.open(name, _FILE_FLAGS, 0o666, dir_fd=directory), 'wb')
 
 
 def guest(parent, name):
@@ -71,8 +194,19 @@ def source_digest(src, ents):
 
 
 def reusable(dst, digest):   # whether dst is the image the stamp beside it says was made from inputs with this digest
-    try: return json.loads(Path(dst + '.inputs.json').read_text()) == {'source': digest, 'image': file_identity(dst)}
+    parent_path, name = _leaf(dst)
+    try:
+        parent = output_dir(parent_path)
+        image_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=parent)
+        try: image = os.fstat(image_fd)
+        finally: os.close(image_fd)
+        if not stat.S_ISREG(image.st_mode): return False
+        stamp = os.open(name + '.inputs.json', os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=parent)
+        with os.fdopen(stamp, encoding='utf-8') as f: saved = json.load(f)
+        return saved == {'source': digest, 'image': [image.st_ino, image.st_size, image.st_mtime_ns, image.st_ctime_ns]}
     except (OSError, ValueError): return False
+    finally:
+        if 'parent' in locals(): os.close(parent)
 
 
 def layout(ents, end):
@@ -87,27 +221,50 @@ def layout(ents, end):
 
 def write(ents, dst, copy):
     """ents (entries(): [name, source, is dir, a, b], breadth-first) → dst + '.part'; copy(source, out) writes one file's bytes to out and returns how many. Fills in each file's a and b"""
-    part = dst + '.part'
-    with open(part, 'wb') as out:
-        out.write(b'\0' * HEAD.size)
-        off = HEAD.size
-        for e in ents:
-            if e[2]: continue
-            e[3], e[4] = off, copy(e[1], out); off += e[4]
-        head, idx = layout(ents, off)
-        out.write(idx)
-        out.seek(0); out.write(head)
-    return part
+    parent_path, name = _leaf(dst)
+    parent, part = output_dir(parent_path, create=True), name + '.part'
+    try:
+        fd = _part_at(parent, part)
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                out.write(b'\0' * HEAD.size)
+                off = HEAD.size
+                for e in ents:
+                    if e[2]: continue
+                    e[3], e[4] = off, copy(e[1], out); off += e[4]
+                head, idx = layout(ents, off)
+                out.write(idx)
+                out.seek(0); out.write(head)
+        except BaseException:
+            _remove_at(parent, part); raise
+    finally:
+        os.close(parent)
+    return os.fspath(parent_path / part)
 
 
 def stamp(dst, digest, image):   # the stamp reusable() checks: dst, with identity image, is the image of inputs with this digest
-    Path(dst + '.inputs.json.part').write_text(json.dumps({'source': digest, 'image': image}))
-    os.replace(dst + '.inputs.json.part', dst + '.inputs.json')
+    atomic_output(os.fspath(dst) + '.inputs.json', lambda out: out.write(json.dumps({'source': digest, 'image': image}).encode()))
 
 
 def publish(part, dst, digest):   # the written image in place, with its stamp
-    os.replace(part, dst)
-    stamp(dst, digest, file_identity(dst))
+    parent_path, name = _leaf(dst)
+    part_path = Path(os.path.abspath(os.fspath(part)))
+    if part_path.parent != parent_path: raise ValueError(f'RomFS temporary file is not beside its output: {part}')
+    parent = output_dir(parent_path)
+    try:
+        os.replace(part_path.name, name, src_dir_fd=parent, dst_dir_fd=parent)
+        image = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(image.st_mode): raise OSError(errno.EINVAL, f'published RomFS is not a regular file: {dst}')
+        identity = [image.st_ino, image.st_size, image.st_mtime_ns, image.st_ctime_ns]
+        stamp_name, stamp_part = name + '.inputs.json', name + '.inputs.json.part'
+        fd = _part_at(parent, stamp_part)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as out: json.dump({'source': digest, 'image': identity}, out)
+        except BaseException:
+            _remove_at(parent, stamp_part); raise
+        os.replace(stamp_part, stamp_name, src_dir_fd=parent, dst_dir_fd=parent)
+    finally:
+        os.close(parent)
 
 
 def copy_file(path, out):
@@ -201,7 +358,7 @@ def pack(src, dst, reuse=False):
             raise RuntimeError('RomFS changed while packing; run the packer again when its files are stable')
         publish(part, dst, digest)
     except BaseException:
-        try: Path(part).unlink(missing_ok=True)
+        try: remove_output(part)
         except OSError: pass
         raise
     return len(ents)
